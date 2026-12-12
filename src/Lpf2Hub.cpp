@@ -9,110 +9,8 @@
 #if defined(ESP32)
 
 #include "Lpf2Hub.h"
-
-/** 
- * Callback if a scan has ended with the results of found devices 
- * only needed to enforce the non blocking scan start
- */
-void scanEndedCallback(NimBLEScanResults results)
-{
-    log_d("Number of devices: %d", results.getCount());
-    for (int i = 0; i < results.getCount(); i++)
-    {
-        log_d("device[%d]: %s", i, results.getDevice(i).toString().c_str());
-    }
-}
-
-/**
- * Derived class which could be added as an instance to the BLEClient for callback handling
- * The current hub is given as a parameter in the constructor to be able to set the 
- * status flags on a disconnect event accordingly
- */
-class Lpf2HubClientCallback : public BLEClientCallbacks
-{
-
-    Lpf2Hub *_lpf2Hub;
-
-public:
-    Lpf2HubClientCallback(Lpf2Hub *lpf2Hub) : BLEClientCallbacks()
-    {
-        _lpf2Hub = lpf2Hub;
-    }
-
-    void onConnect(BLEClient *bleClient)
-    {
-    }
-
-    void onDisconnect(BLEClient *bleClient)
-    {
-        _lpf2Hub->_isConnecting = false;
-        _lpf2Hub->_isConnected = false;
-        log_d("disconnected client");
-    }
-};
-
-/**
- * Scan for BLE servers and find the first one that advertises the service we are looking for.
- */
-class Lpf2HubAdvertisedDeviceCallbacks : public NimBLEAdvertisedDeviceCallbacks
-{
-    Lpf2Hub *_lpf2Hub;
-
-public:
-    Lpf2HubAdvertisedDeviceCallbacks(Lpf2Hub *lpf2Hub) : NimBLEAdvertisedDeviceCallbacks()
-    {
-        _lpf2Hub = lpf2Hub;
-    }
-
-    void onResult(NimBLEAdvertisedDevice *advertisedDevice)
-    {
-        //Found a device, check if the service is contained and optional if address fits requested address
-        log_d("advertised device: %s", advertisedDevice->toString().c_str());
-
-        if (advertisedDevice->haveServiceUUID() && advertisedDevice->getServiceUUID().equals(_lpf2Hub->_bleUuid) && (_lpf2Hub->_requestedDeviceAddress == nullptr || (_lpf2Hub->_requestedDeviceAddress && advertisedDevice->getAddress().equals(*_lpf2Hub->_requestedDeviceAddress))))
-        {
-            advertisedDevice->getScan()->stop();
-            _lpf2Hub->_pServerAddress = new BLEAddress(advertisedDevice->getAddress());
-            _lpf2Hub->_hubName = advertisedDevice->getName();
-
-            if (advertisedDevice->haveManufacturerData())
-            {
-                uint8_t *manufacturerData = (uint8_t *)advertisedDevice->getManufacturerData().data();
-                uint8_t manufacturerDataLength = advertisedDevice->getManufacturerData().length();
-                if (manufacturerDataLength >= 3)
-                {
-                    log_d("manufacturer data hub type: %x", manufacturerData[3]);
-                    //check device type ID
-                    switch (manufacturerData[3])
-                    {
-                    case DUPLO_TRAIN_HUB_ID:
-                        _lpf2Hub->_hubType = HubType::DUPLO_TRAIN_HUB;
-                        break;
-                    case BOOST_MOVE_HUB_ID:
-                        _lpf2Hub->_hubType = HubType::BOOST_MOVE_HUB;
-                        break;
-                    case POWERED_UP_HUB_ID:
-                        _lpf2Hub->_hubType = HubType::POWERED_UP_HUB;
-                        break;
-                    case POWERED_UP_REMOTE_ID:
-                        _lpf2Hub->_hubType = HubType::POWERED_UP_REMOTE;
-                        break;
-                    case CONTROL_PLUS_HUB_ID:
-                        _lpf2Hub->_hubType = HubType::CONTROL_PLUS_HUB;
-                        break;
-                    case MARIO_HUB_ID:
-                        _lpf2Hub->_hubType = HubType::MARIO_HUB;
-                        break;
-                    default:
-                        _lpf2Hub->_hubType = HubType::UNKNOWNHUB;
-                        break;
-                    }
-                }
-            }
-            _lpf2Hub->_isConnecting = true;
-        }
-    }
-};
+#include "BleTransportBtstack.h"
+#include "BleTransportNimble.h"
 
 /**
  * @brief Write value to the remote characteristic
@@ -121,9 +19,14 @@ public:
  */
 void Lpf2Hub::WriteValue(byte command[], int size)
 {
+    if (_transport == nullptr)
+    {
+        log_e("BLE transport not initialized");
+        return;
+    }
     byte commandWithCommonHeader[size + 2] = {(byte)(size + 2), 0x00};
     memcpy(commandWithCommonHeader + 2, command, size);
-    _pRemoteCharacteristic->writeValue(commandWithCommonHeader, sizeof(commandWithCommonHeader), false);
+    _transport->writeCharacteristic(commandWithCommonHeader, size + 2);
 }
 
 /**
@@ -136,6 +39,16 @@ void Lpf2Hub::WriteValue(byte command[], int size)
  */
 void Lpf2Hub::registerPortDevice(byte portNumber, byte deviceType)
 {
+    // Guard against overflow: connectedDevices[] is sized for the largest hub.
+    // Without this check a hub that reports more attachments (or repeated
+    // attachments across reconnect cycles) would write past the array into the
+    // adjacent members (numberOfConnectedDevices, then _transport), corrupting
+    // the BLE transport pointer and producing "BLE transport not initialized".
+    if (numberOfConnectedDevices >= (int)(sizeof(connectedDevices) / sizeof(connectedDevices[0])))
+    {
+        log_w("device list full, cannot register port %x", portNumber);
+        return;
+    }
     log_d("port: %x, device type: %x", portNumber, deviceType);
     Device newDevice = {portNumber, deviceType, nullptr};
     connectedDevices[numberOfConnectedDevices] = newDevice;
@@ -164,7 +77,10 @@ void Lpf2Hub::deregisterPortDevice(byte portNumber)
             hasReachedRemovedIndex = true;
         }
     }
-    if (numberOfConnectedDevices > 0)
+    // Only decrement when the port was actually removed; otherwise a stale or
+    // duplicate DETACHED_IO would shrink the list below the number of entries
+    // actually stored in connectedDevices[].
+    if (hasReachedRemovedIndex && numberOfConnectedDevices > 0)
     {
         numberOfConnectedDevices--;
     }
@@ -197,14 +113,21 @@ void Lpf2Hub::activatePortDevice(byte portNumber, PortValueChangeCallback portVa
 void Lpf2Hub::activatePortDevice(byte portNumber, byte deviceType, PortValueChangeCallback portValueChangeCallback)
 {
     byte mode = getModeForDeviceType(deviceType);
-    log_d("port: %x, device type: %x, callback: %x, mode: %x", portNumber, deviceType, portValueChangeCallback, mode);
+    activatePortDevice(portNumber, portValueChangeCallback, mode);
+}
+
+void Lpf2Hub::activatePortDevice(byte portNumber, PortValueChangeCallback portValueChangeCallback, byte mode, uint32_t delta)
+{
+    log_d("port: %x, callback: %x, mode: %x, delta: %d", portNumber, portValueChangeCallback, mode, delta);
     int deviceIndex = getDeviceIndexForPortNumber(portNumber);
     if (deviceIndex < 0)
     {
+        log_e("no deviceIndex found for port: %x", portNumber);
         return;
     }
     connectedDevices[deviceIndex].Callback = portValueChangeCallback;
-    byte activatePortDeviceMessage[8] = {0x41, portNumber, mode, 0x01, 0x00, 0x00, 0x00, 0x01};
+    byte *deltaBytes = LegoinoCommon::UInt32ToByteArray(delta);
+    byte activatePortDeviceMessage[8] = {0x41, portNumber, mode, deltaBytes[0], deltaBytes[1], deltaBytes[2], deltaBytes[3], 0x01};
     WriteValue(activatePortDeviceMessage, 8);
 }
 
@@ -230,6 +153,47 @@ void Lpf2Hub::deactivatePortDevice(byte portNumber, byte deviceType)
     byte mode = getModeForDeviceType(deviceType);
     byte deactivatePortDeviceMessage[8] = {0x41, portNumber, mode, 0x01, 0x00, 0x00, 0x00, 0x00};
     WriteValue(deactivatePortDeviceMessage, 8);
+}
+
+/**
+ * @brief Activate virtual port for specified physical ports 
+ * 
+ * @param [in] port1 first physical port 
+ * @param [in] port1 second physical port
+ */
+void Lpf2Hub::activateVirtualPort(byte port1, byte port2)
+{
+    byte activateVirtualPortMessage[4] = {0x61, 0x01, port1, port2};
+    WriteValue(activateVirtualPortMessage, 4);
+}
+
+/**
+ * @brief Deactivate virtual port
+ * 
+ * @param [in] virtualPort virtual port 
+ */
+void Lpf2Hub::deactivateVirtualPort(byte virtualPort)
+{
+    byte deactivateVirtualPortMessage[3] = {0x61, 0x0, virtualPort};
+    WriteValue(deactivateVirtualPortMessage, 3);
+}
+
+/**
+ * @brief Activate callback for Hub Attached I/O notifications
+ * 
+ * @param [in] portMessageCallback function which will be called
+ */
+void Lpf2Hub::activatePortMessageCallback(PortMessageCallback portMessageCallback)
+{
+    _portMessageCallback = portMessageCallback;
+}
+
+/**
+ * @brief Deactivate callback for Hub Attached I/O notifications
+ */
+void Lpf2Hub::deactivatePortMessageCallback()
+{
+    _portMessageCallback = nullptr;
 }
 
 /**
@@ -294,17 +258,47 @@ void Lpf2Hub::parseDeviceInfo(uint8_t *pData)
  */
 void Lpf2Hub::parsePortMessage(uint8_t *pData)
 {
+    byte messageSize = pData[0];
     byte port = pData[3];
+    byte deviceType = 0;
     bool isConnected = (pData[4] == 1 || pData[4] == 2) ? true : false;
+    
     if (isConnected)
     {
-        log_d("port %x is connected with device %x", port, pData[5]);
-        registerPortDevice(port, pData[5]);
+        deviceType = pData[5];
+        log_d("port %x is connected with device %x", port, deviceType);
+        registerPortDevice(port, deviceType);
     }
     else
     {
         log_d("port %x is disconnected", port);
         deregisterPortDevice(port);
+    }
+
+    if (_portMessageCallback != nullptr) 
+    {
+        _portMessageCallback(this, port, (DeviceType)deviceType, isConnected);
+    }
+
+    if ( (pData[4] == 0x02) && (messageSize >= 9) )// 0x02 = Attached Virtual I/O
+    {
+        byte port1 = pData[7];
+        byte port2 = pData[8];
+        byte virtualPort = pData[3];
+
+        if (numberOfVirtualPorts >= (int)(sizeof(virtualPorts) / sizeof(virtualPorts[0])) )
+        {
+            log_w("virtual port list full, cannot register virtual port %x", virtualPort);
+        } else
+        {
+            int index = numberOfVirtualPorts++;
+            virtualPorts[index].DeviceType = deviceType;
+            virtualPorts[index].Port1 = port1;
+            virtualPorts[index].Port2 = port2;
+            virtualPorts[index].VirtualPortNumber = virtualPort;
+
+            log_d("virtualport: %x, device type: %x, port1: %x, port2: %x", virtualPort, deviceType, port1, port2);
+        }
     }
 }
 
@@ -656,6 +650,21 @@ byte Lpf2Hub::getModeForDeviceType(byte deviceType)
 }
 
 /**
+ * @brief Get virtual port number assigned by hub for two physical ports
+ * @param [in] port1 first physical port
+ * @param [in] port2 second physical port
+ * @return virtual port number (0 if not found)
+*/
+byte Lpf2Hub::getVirtualPortNumberForPorts(byte port1, byte port2)
+{
+    for (int i=0; i<numberOfVirtualPorts; i++) {
+        if ( (virtualPorts[i].Port1 == port1) && (virtualPorts[i].Port2 == port2) )
+            return virtualPorts[i].VirtualPortNumber;
+    }
+    return 0;
+}
+
+/**
  * @brief Parse the incoming characteristic notification for a Sensor Message if a callback 
  * is registered, the callback of that connected device is called with the received data
  * @param [in] pData The pointer to the received data
@@ -758,39 +767,36 @@ void Lpf2Hub::parsePortAction(uint8_t *pData)
 
 /**
  * @brief Callback function for notifications of a specific characteristic
- * @param [in] pBLERemoteCharacteristic The pointer to the characteristic
  * @param [in] pData The pointer to the received data
  * @param [in] length The length of the data array
- * @param [in] isNotify 
  */
-void Lpf2Hub::notifyCallback(
-    NimBLERemoteCharacteristic *pBLERemoteCharacteristic,
-    uint8_t *pData,
-    size_t length,
-    bool isNotify)
+void Lpf2Hub::handleNotification(const uint8_t *pData, uint16_t length)
 {
-    log_d("notify callback for characteristic %s", pBLERemoteCharacteristic->getUUID().toString().c_str());
+    if (length < 3)
+    {
+        return;
+    }
 
     switch (pData[2])
     {
     case (byte)MessageType::HUB_PROPERTIES:
     {
-        parseDeviceInfo(pData);
+        parseDeviceInfo((uint8_t *)pData);
         break;
     }
     case (byte)MessageType::HUB_ATTACHED_IO:
     {
-        parsePortMessage(pData);
+        parsePortMessage((uint8_t *)pData);
         break;
     }
     case (byte)MessageType::PORT_VALUE_SINGLE:
     {
-        parseSensorMessage(pData);
+        parseSensorMessage((uint8_t *)pData);
         break;
     }
     case (byte)MessageType::PORT_OUTPUT_COMMAND_FEEDBACK:
     {
-        parsePortAction(pData);
+        parsePortAction((uint8_t *)pData);
         break;
     }
     }
@@ -802,25 +808,42 @@ void Lpf2Hub::notifyCallback(
 Lpf2Hub::Lpf2Hub(){};
 
 /**
+ * @brief Destructor - releases the BLE transport that belongs to this hub
+ */
+Lpf2Hub::~Lpf2Hub()
+{
+    delete _transport;
+    _transport = nullptr;
+}
+
+/**
  * @brief Init function set the UUIDs and scan for the Hub
  */
 void Lpf2Hub::init()
 {
     _isConnected = false;
     _isConnecting = false;
-    _bleUuid = BLEUUID(LPF2_UUID);
-    _charachteristicUuid = BLEUUID(LPF2_CHARACHTERISTIC);
     _hubType = HubType::UNKNOWNHUB;
 
-    BLEDevice::init("");
-    pBLEScan = BLEDevice::getScan();
+    // When a hub disconnects it does not send DETACHED_IO – the link just drops.
+    // Without this reset the port attachment list would keep growing across
+    // reconnect cycles until connectedDevices[] overflows into the transport
+    // pointer (causing "BLE transport not initialized").
+    numberOfConnectedDevices = 0;
+    numberOfVirtualPorts = 0;
 
-    pBLEScan->setAdvertisedDeviceCallbacks(new Lpf2HubAdvertisedDeviceCallbacks(this));
+    if (_transport == nullptr)
+    {
+#if defined(LEGOINO_BLE_BTSTACK)
+        _transport = new BleTransportBtstack();
+#elif defined(LEGOINO_BLE_NIMBLE)
+        _transport = new BleTransportNimble();
+#else
+        #warning No BLE library was included into sketch. You need to add: #include <NimBLEDevice.h> in the very beginning of the sketch
+#endif
+    }
 
-    pBLEScan->setActiveScan(true);
-    // start method with callback function to enforce the non blocking scan. If no callback function is used,
-    // the scan starts in a blocking manner
-    pBLEScan->start(_scanDuration, scanEndedCallback);
+    _transport->begin(this, _requestedDeviceAddress, _scanDuration);
 }
 
 /**
@@ -829,7 +852,7 @@ void Lpf2Hub::init()
  */
 void Lpf2Hub::init(std::string deviceAddress)
 {
-    _requestedDeviceAddress = new BLEAddress(deviceAddress);
+    _requestedDeviceAddress = deviceAddress;
     init();
 }
 
@@ -850,7 +873,7 @@ void Lpf2Hub::init(uint32_t scanDuration)
  */
 void Lpf2Hub::init(std::string deviceAddress, uint32_t scanDuration)
 {
-    _requestedDeviceAddress = new BLEAddress(deviceAddress);
+    _requestedDeviceAddress = deviceAddress;
     _scanDuration = scanDuration;
     init();
 }
@@ -859,10 +882,9 @@ void Lpf2Hub::init(std::string deviceAddress, uint32_t scanDuration)
  * @brief Get the address of the HUB (server address)
  * @return HUB Address
  */
-NimBLEAddress Lpf2Hub::getHubAddress()
+LegoHubAddress Lpf2Hub::getHubAddress()
 {
-    NimBLEAddress pAddress = *_pServerAddress;
-    return pAddress;
+    return _transport != nullptr ? _transport->getHubAddress() : LegoHubAddress();
 }
 
 /**
@@ -1083,86 +1105,48 @@ void Lpf2Hub::deactivateHubPropertyUpdate(HubPropertyReference hubProperty)
  */
 bool Lpf2Hub::connectHub()
 {
-    BLEAddress pAddress = *_pServerAddress;
-    NimBLEClient *pClient = nullptr;
+    return connectHub(0, 0);
+}
 
-    log_d("number of ble clients: %d", NimBLEDevice::getClientListSize());
-
-    /** Check if we have a client we should reuse first **/
-    if (NimBLEDevice::getClientListSize())
+/**
+ * @brief Connect to the HUB and request a specific BLE connection interval.
+ * @param [in] minInterval minimum connection interval in units of 1.25 ms
+ * @param [in] maxInterval maximum connection interval in units of 1.25 ms
+ */
+bool Lpf2Hub::connectHub(int minInterval, int maxInterval)
+{
+    if (_transport == nullptr)
     {
-        /** Special case when we already know this device, we send false as the 
-         *  second argument in connect() to prevent refreshing the service database.
-         *  This saves considerable time and power.
-         */
-        pClient = NimBLEDevice::getClientByPeerAddress(pAddress);
-        if (pClient)
-        {
-            if (!pClient->connect(pAddress, false))
-            {
-                log_e("reconnect failed");
-                return false;
-            }
-            log_d("reconnect client");
-        }
-        /** We don't already have a client that knows this device,
-         *  we will check for a client that is disconnected that we can use.
-         */
-        else
-        {
-            pClient = NimBLEDevice::getDisconnectedClient();
-        }
-    }
-
-    /** No client to reuse? Create a new one. */
-    if (!pClient)
-    {
-        if (NimBLEDevice::getClientListSize() >= NIMBLE_MAX_CONNECTIONS)
-        {
-            log_w("max clients reached - no more connections available: %d", NimBLEDevice::getClientListSize());
-            return false;
-        }
-
-        pClient = NimBLEDevice::createClient();
-    }
-
-    if (!pClient->isConnected())
-    {
-        if (!pClient->connect(pAddress))
-        {
-            log_e("failed to connect");
-            return false;
-        }
-    }
-
-    log_d("connected to: %s, RSSI: %d", pClient->getPeerAddress().toString().c_str(), pClient->getRssi());
-    BLERemoteService *pRemoteService = pClient->getService(_bleUuid);
-    if (pRemoteService == nullptr)
-    {
-        log_e("failed to get ble client");
         return false;
     }
-
-    _pRemoteCharacteristic = pRemoteService->getCharacteristic(_charachteristicUuid);
-    if (_pRemoteCharacteristic == nullptr)
+    // Request the connection interval BEFORE connect() so the transport can
+    // apply it during connection establishment (pre-connection approach).
+    // If already connected, the transport will issue a live update instead.
+    if (minInterval > 0 && maxInterval > 0) {
+        _transport->requestConnectionParameterUpdate(minInterval, maxInterval);
+    }
+    if (!_transport->connect())
     {
-        log_e("failed to get ble service");
         return false;
     }
-
-    // register notifications (callback function) for the characteristic
-    if (_pRemoteCharacteristic->canNotify())
-    {
-        _pRemoteCharacteristic->subscribe(true, std::bind(&Lpf2Hub::notifyCallback, this, _1, _2, _3, _4), true);
-    }
-
-    // add callback instance to get notified if a disconnect event appears
-    pClient->setClientCallbacks(new Lpf2HubClientCallback(this));
-
-    // Set states
-    _isConnected = true;
-    _isConnecting = false;
     return true;
+}
+
+/**
+ * @brief Gracefully disconnect from the hub. Clears the connection state, so
+ * isConnected() and isConnecting() return false immediately. The transport
+ * returns to idle and is ready for a subsequent init() + connectHub() cycle.
+ * Safe to call when not connected (no-op).
+ */
+void Lpf2Hub::disconnectHub()
+{
+    if (_transport == nullptr)
+    {
+        return;
+    }
+    _transport->disconnect();
+    _isConnected = false;
+    _isConnecting = false;
 }
 
 /**
@@ -1187,7 +1171,33 @@ bool Lpf2Hub::isConnected()
  * @return Scanning status
  */
 bool Lpf2Hub::isScanning() {
-    return pBLEScan->isScanning();
+    return _transport != nullptr && _transport->isScanning();
+}
+
+/**
+ * @brief Retrieve the ATT MTU negotiated for this connection.
+ * @return ATT MTU in bytes (23 if not connected)
+ */
+int Lpf2Hub::getBleMTU()
+{
+    return _transport != nullptr ? _transport->getMTU() : 23;
+}
+
+/**
+ * @brief Retrieve the BLE connection interval negotiated for this connection.
+ * @return connection interval in units of 1.25 ms (0 if not connected)
+ */
+int Lpf2Hub::getBleConnectionInterval()
+{
+    return _transport != nullptr ? _transport->getConnectionInterval() : 0;
+}
+
+/**
+ * @brief Retrieve the BLE connection interval negotiated for this connection.
+ * @return connection interval in millis (0 if not connected)
+ */
+int Lpf2Hub::getBleConnectionIntervalMillis() {
+    return (((uint32_t)getBleConnectionInterval() * 5u) / 4u);
 }
 
 /**
@@ -1209,13 +1219,33 @@ std::string Lpf2Hub::getHubName()
 }
 
 /**
+ * @brief Set requestCommandFeedback for motor commands
+ * @param [in] flag Flag (true/false) for requesting command feedback
+ */
+void Lpf2Hub::setRequestCommandFeedback(bool flag) {
+    requestCommandFeedback = flag;
+}
+
+/**
  * @brief Set the motor speed on a defined port. 
  * @param [in] port Port of the Hub on which the speed of the motor will set (A, B)
  * @param [in] speed Speed of the Motor -100..0..100 negative values will reverse the rotation
  */
-void Lpf2Hub::setBasicMotorSpeed(byte port, int speed = 0)
+void Lpf2Hub::setBasicMotorSpeed(byte port, int speed)
 {
-    byte setMotorCommand[8] = {0x81, port, 0x11, 0x51, 0x00, LegoinoCommon::MapSpeed(speed)}; //train, batmobil
+    byte setMotorCommand[8] = {0x81, port, requestCommandFeedback ? 0x11 : 0x10, 0x51, 0x00, LegoinoCommon::MapSpeed(speed)}; //train, batmobil
+    WriteValue(setMotorCommand, 6);
+}
+
+/**
+ * @brief Sets the speed for dual motors on a virtual port
+ * @param [in] virtualPort Virtual Port of the Hub on which the speed of the motor will set
+ * @param [in] speed1 Speed of the Motor1 -100..0..100 negative values will reverse the rotation
+ * @param [in] speed2 Speed of the Motor2 -100..0..100 negative values will reverse the rotation
+ */
+void Lpf2Hub::setBasicMotorSpeedForVirtualPort(byte virtualPort, int speed1, int speed2)
+{
+    byte setMotorCommand[8] = {0x81, virtualPort, requestCommandFeedback ? 0x11 : 0x10, 0x02, LegoinoCommon::MapSpeed(speed1), LegoinoCommon::MapSpeed(speed2)};
     WriteValue(setMotorCommand, 6);
 }
 
@@ -1236,7 +1266,7 @@ void Lpf2Hub::stopBasicMotor(byte port)
 void Lpf2Hub::setTachoMotorSpeed(byte port, int speed, byte maxPower, BrakingStyle brakingStyle)
 {
     //Use acc and dec profile (0x03 last two bits set)
-    byte setMotorCommand[8] = {0x81, port, 0x11, 0x01, LegoinoCommon::MapSpeed(speed), maxPower, (byte)brakingStyle, 0x03};
+    byte setMotorCommand[8] = {0x81, port, requestCommandFeedback ? 0x11 : 0x10, 0x01, LegoinoCommon::MapSpeed(speed), maxPower, (byte)brakingStyle, 0x03};
     WriteValue(setMotorCommand, 8);
 }
 
@@ -1281,11 +1311,11 @@ void Lpf2Hub::setDecelerationProfile(byte port, int16_t time)
  * @param [in] maximum Power of the Motor 0..100 (default value = 100)
  * @param [in] brakingStyle Braking style how the motor will stop. Brake(default), Float, Hold are available
  */
-void Lpf2Hub::setTachoMotorSpeedForTime(byte port, int speed, int16_t time = 0, byte maxPower, BrakingStyle brakingStyle)
+void Lpf2Hub::setTachoMotorSpeedForTime(byte port, int speed, int16_t time, byte maxPower, BrakingStyle brakingStyle)
 {
     //Use acc and dec profile (0x03 last two bits set)
     byte *timeBytes = LegoinoCommon::Int16ToByteArray(time);
-    byte setMotorCommand[10] = {0x81, port, 0x11, 0x09, timeBytes[0], timeBytes[1], LegoinoCommon::MapSpeed(speed), maxPower, (byte)brakingStyle, 0x03};
+    byte setMotorCommand[10] = {0x81, port, requestCommandFeedback ? 0x11 : 0x10, 0x09, timeBytes[0], timeBytes[1], LegoinoCommon::MapSpeed(speed), maxPower, (byte)brakingStyle, 0x03};
     WriteValue(setMotorCommand, 10);
 }
 
@@ -1301,7 +1331,7 @@ void Lpf2Hub::setTachoMotorSpeedForDegrees(byte port, int speed, int32_t degrees
 {
     byte *degreeBytes = LegoinoCommon::Int32ToByteArray(degrees);
     //Use acc and dec profile (0x03 last two bits set)
-    byte setMotorCommand[12] = {0x81, port, 0x11, 0x0B, degreeBytes[0], degreeBytes[1], degreeBytes[2], degreeBytes[3], LegoinoCommon::MapSpeed(speed), maxPower, (byte)brakingStyle, 0x03};
+    byte setMotorCommand[12] = {0x81, port, requestCommandFeedback ? 0x11 : 0x10, 0x0B, degreeBytes[0], degreeBytes[1], degreeBytes[2], degreeBytes[3], LegoinoCommon::MapSpeed(speed), maxPower, (byte)brakingStyle, 0x03};
     WriteValue(setMotorCommand, 12);
 }
 
@@ -1312,12 +1342,13 @@ void Lpf2Hub::setTachoMotorSpeedForDegrees(byte port, int speed, int32_t degrees
  * @param [in] position Position in degrees (relative to zero point on power up, or encoder reset) -2,147,483,648..0..2,147,483,647
  * @param [in] maximum Power of the Motor 0..100 (default value = 100)
  * @param [in] brakingStyle Braking style how the motor will stop. Brake(default), Float, Hold are available
+ * @param [in] profile Bitmask for acceleration/deceleration profiles (0x00 = None, 0x01 = Use Acceleration Profile, 0x02 = Use Deceleration Profile, 0x03 = Use Both)
  */
-void Lpf2Hub::setAbsoluteMotorPosition(byte port, int speed, int32_t position, byte maxPower, BrakingStyle brakingStyle)
+void Lpf2Hub::setAbsoluteMotorPosition(byte port, int speed, int32_t position, byte maxPower, BrakingStyle brakingStyle, byte profile)
 {
     byte *positionBytes = LegoinoCommon::Int32ToByteArray(position);
     //Use acc and dec profile (0x03 last two bits set)
-    byte setMotorCommand[12] = {0x81, port, 0x11, 0x0D, positionBytes[0], positionBytes[1], positionBytes[2], positionBytes[3], LegoinoCommon::MapSpeed(speed), maxPower, (byte)brakingStyle, 0x03};
+    byte setMotorCommand[12] = {0x81, port, requestCommandFeedback ? 0x11 : 0x10, 0x0D, positionBytes[0], positionBytes[1], positionBytes[2], positionBytes[3], LegoinoCommon::MapSpeed(speed), maxPower, (byte)brakingStyle, profile};
     WriteValue(setMotorCommand, 12);
 }
 
@@ -1331,7 +1362,7 @@ void Lpf2Hub::setAbsoluteMotorEncoderPosition(byte port, int32_t position)
     byte *positionBytes = LegoinoCommon::Int32ToByteArray(position);
     //WriteModeData (0x51)
     //PresetEncoder mode (0x02)
-    byte setMotorCommand[9] = {0x81, port, 0x11, 0x51, 0x02, positionBytes[0], positionBytes[1], positionBytes[2], positionBytes[3]};
+    byte setMotorCommand[9] = {0x81, port, requestCommandFeedback ? 0x11 : 0x10, 0x51, 0x02, positionBytes[0], positionBytes[1], positionBytes[2], positionBytes[3]};
     WriteValue(setMotorCommand, 9);
 }
 
@@ -1348,7 +1379,7 @@ void Lpf2Hub::setTachoMotorSpeedsForDegrees(int speedLeft, int speedRight, int32
     byte *degreeBytes = LegoinoCommon::Int32ToByteArray(degrees);
     byte port = (byte)MoveHubPort::AB;
     //Use acc and dec profile (0x03 last two bits set)
-    byte setMotorCommand[13] = {0x81, port, 0x11, 0x0C, degreeBytes[0], degreeBytes[1], degreeBytes[2], degreeBytes[3], LegoinoCommon::MapSpeed(speedLeft), LegoinoCommon::MapSpeed(speedRight), maxPower, (byte)brakingStyle, 0x03}; //boost with time
+    byte setMotorCommand[13] = {0x81, port, requestCommandFeedback ? 0x11 : 0x10, 0x0C, degreeBytes[0], degreeBytes[1], degreeBytes[2], degreeBytes[3], LegoinoCommon::MapSpeed(speedLeft), LegoinoCommon::MapSpeed(speedRight), maxPower, (byte)brakingStyle, 0x03}; //boost with time
     WriteValue(setMotorCommand, 13);
 }
 

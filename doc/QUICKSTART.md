@@ -15,7 +15,7 @@ To develop your application you have to download the Arduino Integrated Developm
 After the download, just install the tool
 
 ## Step 4: Install the Legoino Library
-To use the Legoino library in the Arduino environment you have to install it with the Arduino Library Manager. You can find it in the Tools Menu. Open the library manager and search for `legoino` Select Install with the latest version. A popup window will appear which shows you the depentend library NimBLE-Arduino. Just select `Install all` to be prepared for you first sketch.
+To use the Legoino library in the Arduino environment you have to install it with the Arduino Library Manager. You can find it in the Tools Menu. Open the library manager and search for `legoino` Select Install with the latest version. A popup window will appear which shows you the dependent library NimBLE-Arduino (version 2.6.0 or newer). Just select `Install all` to be prepared for you first sketch.
 ![Arduino Library Manager](Legoino_Library_Manager.gif)
 
 

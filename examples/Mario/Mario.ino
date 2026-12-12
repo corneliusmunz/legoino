@@ -8,6 +8,7 @@
  * 
  */
 
+#include <NimBLEDevice.h>
 #include "Lpf2Hub.h"
 
 DeviceType pantSensor = DeviceType::MARIO_HUB_PANT_SENSOR;

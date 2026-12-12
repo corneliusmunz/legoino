@@ -10,6 +10,7 @@
  * 
  */
 
+#include <NimBLEDevice.h>
 #include "Lpf2Hub.h"
 
 // Define here the linear/angular motor which you will connect to a port of your hub

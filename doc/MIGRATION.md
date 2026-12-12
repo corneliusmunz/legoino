@@ -1,3 +1,9 @@
+# Migration from 1.x.x to 2.0.0
+
+Due to support of multiple bluetooth libraries, an explicit library include is required if NimBLE is used.
+
+Add an explicit `#include <NimBLEDevice.h>` in the very beginning of the sketch.
+
 # Migration from 0.x.x to 1.0.0
 
 Due to changes in the structure of the code, the existent sketches of former libraries (< version 1.0.0) have to be migrated. 

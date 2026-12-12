@@ -12,14 +12,15 @@
 #define Lpf2Hub_h
 
 #include "Arduino.h"
-#include "NimBLEDevice.h"
 #include "Lpf2HubConst.h"
 #include "LegoinoCommon.h"
+#include "BleTransport.h"
 
-using namespace std::placeholders;
+class BleTransport;
 
 typedef void (*HubPropertyChangeCallback)(void *hub, HubPropertyReference hubProperty, uint8_t *pData);
 typedef void (*PortValueChangeCallback)(void *hub, byte portNumber, DeviceType deviceType, uint8_t *pData);
+typedef void (*PortMessageCallback)(void *hub, byte portNumber, DeviceType deviceType, bool isConnected);
 
 struct Device
 {
@@ -28,12 +29,24 @@ struct Device
   PortValueChangeCallback Callback;
 };
 
+struct VirtualPort
+{
+  byte Port1;
+  byte Port2;
+  byte DeviceType;
+  byte VirtualPortNumber;
+};
+
 class Lpf2Hub
 {
 
 public:
   // constructor
   Lpf2Hub();
+  // Releases the BLE transport of this hub. The member declarations below are
+  // part of the public API that sketches use (e.g. _hubName), so the destructor
+  // stays non-virtual - Lpf2Hub (and Boost) are used as concrete objects.
+  ~Lpf2Hub();
 
   // initializer methods
   void init();
@@ -43,10 +56,15 @@ public:
 
   // hub related methods
   bool connectHub();
+  bool connectHub(int minInterval, int maxInterval);
+  void disconnectHub();
   bool isConnected();
   bool isConnecting();
   bool isScanning();
-  NimBLEAddress getHubAddress();
+  int getBleMTU();
+  int getBleConnectionInterval();
+  int getBleConnectionIntervalMillis();
+  LegoHubAddress getHubAddress();
   HubType getHubType();
   std::string getHubName();
   void setHubName(char name[]);
@@ -60,12 +78,18 @@ public:
   byte getDeviceTypeForPortNumber(byte portNumber);
   byte getPortForDeviceType(byte deviceType);
   byte getModeForDeviceType(byte deviceType);
+  byte getVirtualPortNumberForPorts(byte port1, byte port2);
   void registerPortDevice(byte portNumber, byte deviceType);
   void deregisterPortDevice(byte portNumber);
   void activatePortDevice(byte portNumber, byte deviceType, PortValueChangeCallback portValueChangeCallback = nullptr);
   void activatePortDevice(byte portNumber, PortValueChangeCallback portValueChangeCallback = nullptr);
+  void activatePortDevice(byte portNumber, PortValueChangeCallback portValueChangeCallback, byte mode, uint32_t delta = 1);
   void deactivatePortDevice(byte portNumber, byte deviceType);
   void deactivatePortDevice(byte portNumber);
+  void activateVirtualPort(byte port1, byte port2);
+  void deactivateVirtualPort(byte virtualPort);
+  void activatePortMessageCallback(PortMessageCallback portMessageCallback);
+  void deactivatePortMessageCallback();
 
   // write (set) operations on port devices
   void WriteValue(byte command[], int size);
@@ -74,8 +98,12 @@ public:
   void setLedRGBColor(char red, char green, char blue);
   void setLedHSVColor(int hue, double saturation, double value);
 
+  // sets command feedback for motor commands
+  void setRequestCommandFeedback(bool flag);
+
   void stopBasicMotor(byte port);
   void setBasicMotorSpeed(byte port, int speed);
+  void setBasicMotorSpeedForVirtualPort(byte virtualPort, int speed1, int speed2);
 
   void setAccelerationProfile(byte port, int16_t time);
   void setDecelerationProfile(byte port, int16_t time);
@@ -85,7 +113,7 @@ public:
   void setTachoMotorSpeedForDegrees(byte port, int speed, int32_t degrees, byte maxPower = 100, BrakingStyle brakingStyle = BrakingStyle::BRAKE);
   void setTachoMotorSpeedsForDegrees(int speedLeft, int speedRight, int32_t degrees, byte maxPower = 100, BrakingStyle brakingStyle = BrakingStyle::BRAKE);
 
-  void setAbsoluteMotorPosition(byte port, int speed, int32_t position, byte maxPower = 100, BrakingStyle brakingStyle = BrakingStyle::BRAKE);
+  void setAbsoluteMotorPosition(byte port, int speed, int32_t position, byte maxPower = 100, BrakingStyle brakingStyle = BrakingStyle::BRAKE, byte profile = 0x03);
   void setAbsoluteMotorEncoderPosition(byte port, int32_t position);
 
   void playSound(byte sound);
@@ -123,13 +151,7 @@ public:
   std::string parseHubAdvertisingName(uint8_t *pData);
 
   // BLE specific stuff
-  void notifyCallback(NimBLERemoteCharacteristic *pBLERemoteCharacteristic, uint8_t *pData, size_t length, bool isNotify);
-  BLEUUID _bleUuid;
-  BLEUUID _charachteristicUuid;
-  BLEAddress *_pServerAddress;
-  BLEAddress *_requestedDeviceAddress = nullptr;
-  BLERemoteCharacteristic *_pRemoteCharacteristic;
-  BLEScan *pBLEScan;
+  void handleNotification(const uint8_t *pData, uint16_t length);
   HubType _hubType;
   std::string _hubName;
   boolean _isConnecting;
@@ -138,13 +160,23 @@ public:
 private:
   // Notification callbacks
   HubPropertyChangeCallback _hubPropertyChangeCallback = nullptr;
+  PortMessageCallback _portMessageCallback = nullptr;
 
   // List of connected devices
-  Device connectedDevices[13];
+  Device connectedDevices[24];
   int numberOfConnectedDevices = 0;
+
+  // List of virtual ports
+  VirtualPort virtualPorts[4];
+  int numberOfVirtualPorts = 0;
+
+  // BLE transport (BTstack or NimBLE backend, selected at compile time)
+  BleTransport *_transport = nullptr;
+  std::string _requestedDeviceAddress;
 
   //BLE settings
   uint32_t _scanDuration = 10;
+  bool requestCommandFeedback = true;  
 };
 
 #endif // Lpf2Hub_h
