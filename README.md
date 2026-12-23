@@ -14,7 +14,10 @@ It is also possible to use the "old" Power Function IR Modules and control them 
 
 ## Arduino Hardware and dependent libraries
 
-The library is implemented for **ESP32** boards and uses the ESP32 [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino) library as dependency. This should be installed via the Arduino library manager before using Legoino.
+The library is implemented for **ESP32** boards and supports two BLE backends that are detected automatically at compile time from the libraries present in your sketch workspace:
+
+* **[NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino)** (>= 2.6.0) — install it via the Arduino library manager; the legacy 1.x API is not supported anymore and no `setup()`/`loop()` changes are needed.
+* **[BTstack](https://github.com/bluekitchen/btstack)** (standalone BTstack host or as a part of [Bluepad32](https://github.com/ricardoquesada/bluepad32)) — see the [BTstack guide](doc/BTSTACK.md), this implementation has several differences and limitations
 
 
 ## Quickstart
@@ -24,7 +27,9 @@ You can find a step by step instruction to your first Legoino project on the fol
 
 ## Breaking Changes
 
-Starting from version 1.0.0 many functions have been renamed and the global variables have been replaced by callback functions. In former versions the reading of sensor values of single or multiple sensors and even reading sensors from different hubs, was not working properly. Due to the changes to the NimBLE-Arduino library the callbacks can now be part of member functions and don't have to be defined globally.
+Starting from version 1.0.0 many functions have been renamed and the global variables have been replaced by callback functions. In former versions the reading of sensor values of single or multiple sensors and even reading sensors from different hubs, was not working properly. Due to the changes to the BLE backend the callbacks can now be part of member functions and don't have to be defined globally.
+
+Starting from version 2.0.0 multiple bluetooth libraries are supported (NimBLE and BTstack). For using with NimBLE, an explicit `#include <NimBLEDevice.h>` is required in the very beginning of the sketch.
 
 So have a look at the changes and adapt your sketches to the new callbacks. You can find a migration guide here:
 [Migration Guide](doc/MIGRATION.md)
@@ -451,12 +456,7 @@ There is an undocumented hub property `0x12` to control the volume of the hub. T
 
 # Connection to more than 3 hubs
 
-It is possible to connect to up to 9 hubs in parallel with a common ESP32 board. To enable the connection to more than 3 hubs, you have to change a single configuration of the NimBLE library. Just open the ```nimconfig.h``` file located in your Arduino library folder in the directory ```NimBLE-Arduino/src```. Open the file with an editor and change the following settings to your demands:
-
-```
-/** @brief Sets the number of simultaneous connections (esp controller max is 9) */
-#define CONFIG_BT_NIMBLE_MAX_CONNECTIONS 3
-```
+It is possible to connect to up to 9 hubs in parallel with a common ESP32 board. The connection count is limited by the Bluetooth controller (max is 9). For the NimBLE backend raise `CONFIG_BT_NIMBLE_MAX_CONNECTIONS` in `nimconfig.h` of the NimBLE-Arduino library; for the BTstack backend raise `LEGOINO_MAX_HUBS` in `src/BleTransportBtstack.cpp` (see the [BTstack guide](doc/BTSTACK.md)).
 
 Then close the Arduino environment and open it again to force the rebuild of the library. Open your sketch build and upload it and be happy with multiple connections.
 
@@ -492,7 +492,7 @@ Thanks to [@wmarkow](https://github.com/wmarkow) for his detailed input about hu
 
 # Remarks
 
-Prerequisite of that library is the NimBLE-Arduino library (https://github.com/h2zero/NimBLE-Arduino) with at least version 1.0.1. Otherwise the notifications of changed characteristic values will not work. So just install the version 1.0.1 of that library via the Arduino Library manager or the platform.io library manager (https://www.arduinolibraries.info/libraries/nim-ble-arduino) as a prerequisite.
+Prerequisite of that library is the NimBLE-Arduino library (https://github.com/h2zero/NimBLE-Arduino) with at least version 2.6.0. Legoino is built against the NimBLE-Arduino 2.x API, so the legacy 1.x releases are not supported anymore. So just install version 2.6.0 (or newer) of that library via the Arduino Library manager or the platform.io library manager (https://www.arduinolibraries.info/libraries/nim-ble-arduino) as a prerequisite.
 
 Up to now the library is only tested for a Powered Up Train controllers, Boost controllers, Control+ Hubs, PoweredUp Remote, Duplo Train Hub and Mario Hub. You can connect to your Hub, set the LED color, set the Hub name, control the motors (speed, port, movements) and shut down the Hub via a Arduino command. You also are able to read in hub device infos (RSSI, battery level, tilt) and sensor values (color, distance, rotation angle).
 

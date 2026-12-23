@@ -15,6 +15,7 @@ on:
 
 jobs:
   build:
+    #if: false # comment to disable running this github action in branch
     name: ${{ matrix.arduino-boards-fqbn }}
     runs-on: ubuntu-latest
     

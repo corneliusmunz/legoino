@@ -61,7 +61,7 @@ void Boost::rotate(int degrees)
  * @brief rotate left (Port AB) with the default speed and stop after degrees (default 90)
  * @param [in] degrees (default 90)
  */
-void Boost::rotateLeft(int degrees = 90)
+void Boost::rotateLeft(int degrees)
 {
     rotate(-degrees);
 }
@@ -70,7 +70,7 @@ void Boost::rotateLeft(int degrees = 90)
  * @brief rotate right (Port AB) with the default speed and stop after degrees (default 90)
  * @param [in] degrees (default 90)
  */
-void Boost::rotateRight(int degrees = 90)
+void Boost::rotateRight(int degrees)
 {
     rotate(degrees);
 }
@@ -97,12 +97,12 @@ void Boost::moveArc(int degrees)
  * @brief move an arc left (Port AB) with the default speed and stop after degrees (default 90)
  * @param [in] degrees (default 90)
  */
-void Boost::moveArcLeft(int degrees = 90)
+void Boost::moveArcLeft(int degrees)
 {
     moveArc(-degrees);
 }
 
-void Boost::moveArcRight(int degrees = 90)
+void Boost::moveArcRight(int degrees)
 {
     moveArc(degrees);
 }

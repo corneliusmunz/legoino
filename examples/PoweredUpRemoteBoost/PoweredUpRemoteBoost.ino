@@ -19,6 +19,7 @@
  * 
  */
 
+#include <NimBLEDevice.h>
 #include "Lpf2Hub.h"
 #include "Boost.h"
 

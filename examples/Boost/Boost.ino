@@ -7,6 +7,7 @@
  * 
  */
 
+#include <NimBLEDevice.h>
 #include "Boost.h"
 
 // create a hub instance

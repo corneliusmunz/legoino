@@ -13,6 +13,7 @@
  * 
  */
 
+#include <NimBLEDevice.h>
 #include "Lpf2Hub.h"
 
 // create a hub instance

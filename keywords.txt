@@ -16,6 +16,7 @@ PowerFunctions	KEYWORD1
 #######################################
 init	KEYWORD2
 connectHub	KEYWORD2
+disconnectHub	KEYWORD2
 isConnected KEYWORD2
 isConnecting	KEYWORD2
 isScanning	KEYWORD2

@@ -17,6 +17,7 @@
  * 
  */
 
+#include <NimBLEDevice.h>
 #include "Lpf2HubEmulation.h"
 #include "PowerFunctions.h"
 #include "LegoinoCommon.h"
